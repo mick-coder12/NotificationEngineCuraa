@@ -4,30 +4,24 @@
 
 ### Component and Data Flow
 
-```mermaid
-flowchart LR
-  Client[React + TanStack Query] -->|POST /api/notifications| API[Express API + Zod]
-  API -->|1. INSERT SCHEDULED| SQL[(MySQL)]
-  API -->|2. Enqueue / Delay| Redis[(Redis / BullMQ: Delayed -> Waiting -> Active)]
-  Redis -->|Consume Job| Worker[Separate Node Worker]
-  Worker -->|Read Provider Mode| Redis
-  Worker -->|Send Primary / Fallback| Providers[Mock EMAIL & SMS Providers]
-  Worker -->|Insert delivery_attempts + Update Status| SQL
-```
+1. Client (React + TanStack Query) -> POST /api/notifications -> Express API (Zod validation)
+2. Express API -> INSERT notification as SCHEDULED -> MySQL
+3. Express API -> Enqueue job (immediate or delayed) -> Redis / BullMQ (Delayed -> Waiting -> Active)
+4. Express API -> Return 202 Accepted immediately (< 300ms) -> Client
+5. Redis / BullMQ -> Deliver job -> Separate Node Worker
+6. Separate Node Worker -> Read provider mode (HEALTHY / SLOW / FAIL_503) -> Redis
+7. Separate Node Worker -> Send via Primary channel (and Fallback channel if Primary fails) -> Mock EMAIL & SMS Providers
+8. Separate Node Worker -> Insert attempt log into delivery_attempts and update final status in notifications -> MySQL
 
 ### Notification State Machine
 
-```mermaid
-stateDiagram-v2
-  [*] --> SCHEDULED: API saves and enqueues (202 Accepted)
-  SCHEDULED --> CANCELLED: User cancels (atomic SQL update)
-  SCHEDULED --> SCHEDULED: User reschedules (new BullMQ delay)
-  SCHEDULED --> PROCESSING: Worker claims job
-  PROCESSING --> DELIVERED: Primary channel succeeds
-  PROCESSING --> DELIVERED: Primary fails -> Fallback succeeds
-  PROCESSING --> FAILED: Primary and Fallback both fail
-```
-
+- New Request -> SCHEDULED (API saves to MySQL and enqueues in BullMQ, returns 202 Accepted)
+- SCHEDULED -> CANCELLED (User cancels via atomic conditional SQL update; BullMQ job removed)
+- SCHEDULED -> SCHEDULED (User reschedules via atomic conditional SQL update; BullMQ job replaced with new delay)
+- SCHEDULED -> PROCESSING (Worker atomically claims the job when due)
+- PROCESSING -> DELIVERED (Primary channel succeeds)
+- PROCESSING -> DELIVERED (Primary channel fails, then Fallback channel succeeds)
+- PROCESSING -> FAILED (Primary channel fails and Fallback channel fails or is not set)
 ### 3 Concrete Partial Failure Points
 1. API crash between SQL insert and Redis enqueue: The notification is persisted as SCHEDULED in MySQL, but no BullMQ job is created (orphaned notification).
 2. Worker crash after provider delivery and before SQL update: The downstream provider delivers the message, but MySQL still shows PROCESSING and BullMQ retries the stalled job.
